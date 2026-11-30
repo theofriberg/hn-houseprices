@@ -32,3 +32,20 @@ From search results (all rows): price, asking price, price change %, kr/m², liv
 rooms, monthly fee, sold date, lat/lon, address, area slug, broker agency.
 From detail pages (rows covered by `details`): floor, floors in building, construction year, tenure,
 district, BRF name + org nr, running costs, amenities, number of recorded sales.
+
+## Sharing the data
+
+`data/` is git-ignored. Before sharing a CSV, scrub it:
+
+```sh
+python scripts/scrub_dataset.py data/stockholm_innerstad_lagenheter.csv          # -> *_scrubbed.csv
+python scripts/scrub_dataset.py data/stockholm_innerstad_lagenheter.csv --check  # report only
+```
+
+By default it only removes direct personal data: columns with people's names or contact
+details (e.g. `broker_name`, `seller`), and any cell that looks like an email, phone number or
+personnummer. Addresses, BRF names, coordinates and dates are kept. Stricter options:
+`--drop-columns street_address url`, `--coord-decimals 3`, `--month-only`.
+
+Test fixtures in `tests/fixtures/` are trimmed and anonymised (fake addresses, rounded coordinates,
+no broker data).

@@ -51,6 +51,30 @@ def test_strip_personal_removes_broker_contact():
     assert "@" not in dumped and "phoneNumber" not in dumped and '"broker"' not in dumped
 
 
+def test_scrub_dataset(tmp_path):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("scrub", Path(__file__).parents[1] / "scripts" / "scrub_dataset.py")
+    scrub = importlib.util.module_from_spec(spec); spec.loader.exec_module(scrub)
+    src = tmp_path / "in.csv"
+    src.write_text(
+        "id,street_address,sold_date,final_price,lat,amenities,brf_name,brf_orgnr,broker_name\n"
+        "1,Gatan 1,2026-11-30,6790000,59.3369675,balkong,BRF X,7696032775,Anna A\n"
+        "2,Gatan 2,2025-01-02,4500000,59.31,ring 070-123 45 67,BRF Y,7696032775,Bo B\n"
+        "3,Gatan 3,2025-01-03,4500000,59.31,mejla a.b@ex.se,BRF Z,7696032775,\n"
+        "4,Gatan 4,2025-01-04,4500000,59.31,pnr 19800101-1234,BRF Z,7696032775,\n")
+    out = tmp_path / "out.csv"
+    assert scrub.main([str(src), "-o", str(out)]) == 0
+    rows = list(csv.DictReader(out.open()))
+    # only the person-name column goes; BRF data, address, exact coords and dates stay
+    assert list(rows[0]) == ["id", "street_address", "sold_date", "final_price", "lat",
+                             "amenities", "brf_name", "brf_orgnr"]
+    assert rows[0]["sold_date"] == "2026-11-30" and rows[0]["lat"] == "59.3369675"
+    assert rows[0]["brf_name"] == "BRF X" and rows[0]["brf_orgnr"] == "7696032775"
+    assert rows[0]["final_price"] == "6790000" and rows[0]["amenities"] == "balkong"
+    assert [r["amenities"] for r in rows[1:]] == ["", "", ""]
+    assert scrub.main([str(src), "-o", str(src)]) == 1  # never overwrites its input
+
+
 def test_formatters():
     assert parse_number("1\xa0450\xa0000\xa0kr") == 1_450_000
     assert parse_number("2,5\xa0rum") == 2.5
