@@ -1,15 +1,34 @@
 # hn-pricing
 
-Scrapes Hemnet closing prices (slutpriser) for **apartments in Stockholms innerstad**
-("Stockholm - inom tullarna", Hemnet location id 898741) to build a price regression model.
+Scrapes closing prices (slutpriser) for **apartments in Stockholms innerstad**
+("Stockholm - inom tullarna") from a large Swedish property listing portal, to build a price
+regression model.
+
+## Dataset
+
+The current scrape covers **27,051 apartment sales** from 2023-11-30 to 2026-11-30.
+The median sale is 5.6 MSEK for 51 m². The data itself is not part of this repo (`data/` is
+git-ignored). The CSV has these columns:
+
+| Group | Columns |
+|---|---|
+| Listing | `id`, `url`, `street_address`, `area_slug`, `location_description`, `housing_form`, `listing_product` |
+| Sale | `sold_date`, `sold_timestamp`, `final_price`, `asking_price`, `price_change_pct`, `sqm_price` |
+| Apartment | `living_area`, `supplemental_area`, `rooms`, `monthly_fee`, `land_area` |
+| Location | `lat`, `lon` |
+| Broker | `broker_agency` (the agency only, no personal data) |
+| Detail page | `tenure`, `district`, `district_all`, `floor`, `floors_in_building`, `construction_year`, `construction_year_raw`, `running_costs_yearly`, `brf_name`, `brf_orgnr`, `times_viewed`, `amenities`, `n_sales_in_history`, `detail_living_area`, `detail_rooms`, `detail_fee` |
+
+The search-result columns are filled for every row. The detail-page columns are only filled for
+listings whose detail page has been fetched (one extra request each), about 1,000 so far.
 
 ## Run
 
 ```sh
-uv run hn-scrape all                    # last 3 years, details for up to 2000 listings
-uv run hn-scrape list --years 3         # only the search-result stage
+uv run hn-scrape all                        # last 3 years, details for up to 2000 listings
+uv run hn-scrape list --years 3             # only the search-result stage
 uv run hn-scrape details --max-details 5000
-uv run hn-scrape export                 # rebuild the CSV from what's stored
+uv run hn-scrape export                     # rebuild the CSV from what's stored
 uv run --group dev pytest                   # offline tests (no network)
 ```
 
@@ -25,30 +44,8 @@ Every stage resumes where it left off (state in `data/raw/`). Output: `data/stoc
   band (and halves any band that hits the limit). Results are newest first, so each band stops
   once it reaches sales older than the cutoff.
 - Broker names, emails and phone numbers are removed before anything is written to disk.
-
-## Columns
-
-From search results (all rows): price, asking price, price change %, kr/m², living/supplemental area,
-rooms, monthly fee, sold date, lat/lon, address, area slug, broker agency.
-From detail pages (rows covered by `details`): floor, floors in building, construction year, tenure,
-district, BRF name + org nr, running costs, amenities, number of recorded sales.
-
-## Sharing the data
-
-`data/` is git-ignored. Before sharing a CSV, scrub it:
-
-```sh
-python scripts/scrub_dataset.py data/stockholm_innerstad_lagenheter.csv          # -> *_scrubbed.csv
-python scripts/scrub_dataset.py data/stockholm_innerstad_lagenheter.csv --check  # report only
-```
-
-By default it only removes direct personal data: columns with people's names or contact
-details (e.g. `broker_name`, `seller`), and any cell that looks like an email, phone number or
-personnummer. Addresses, BRF names, coordinates and dates are kept. Stricter options:
-`--drop-columns street_address url`, `--coord-decimals 3`, `--month-only`.
-
-Test fixtures in `tests/fixtures/` are trimmed and anonymised (fake addresses, rounded coordinates,
-no broker data).
+- Test fixtures in `tests/fixtures/` are trimmed and anonymised (fake addresses, rounded
+  coordinates, no broker data).
 
 ## Modelling
 
