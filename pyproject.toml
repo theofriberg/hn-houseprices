@@ -10,6 +10,17 @@ hn-scrape = "hn.cli:main"
 
 [dependency-groups]
 dev = ["pytest>=8"]
+ml = [
+    "pandas>=2",
+    "numpy",
+    "scikit-learn",
+    "xgboost",
+    "optuna",
+    "matplotlib",
+    "jupyterlab",
+    "ipykernel",
+    "nbconvert",
+]
 
 [build-system]
 requires = ["hatchling"]

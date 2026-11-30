@@ -49,3 +49,18 @@ personnummer. Addresses, BRF names, coordinates and dates are kept. Stricter opt
 
 Test fixtures in `tests/fixtures/` are trimmed and anonymised (fake addresses, rounded coordinates,
 no broker data).
+
+## Modelling
+
+```sh
+uv sync --group ml
+uv run jupyter lab notebooks/
+```
+
+- `src/hn/features.py`: feature engineering, cleaning, time-based split and error report
+  (shared by notebooks and training code).
+- `notebooks/01_feature_engineering.ipynb`: data exploration, feature checks, baseline XGBoost,
+  feature ablation, error analysis.
+
+Clear notebook outputs before committing (they show addresses from the data):
+`uv run jupyter nbconvert --clear-output --inplace notebooks/*.ipynb`.
