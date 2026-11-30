@@ -1,0 +1,34 @@
+# hn-pricing
+
+Scrapes Hemnet closing prices (slutpriser) for **apartments in Stockholms innerstad**
+("Stockholm - inom tullarna", Hemnet location id 898741) to build a price regression model.
+
+## Run
+
+```sh
+uv run hn-scrape all                    # last 3 years, details for up to 2000 listings
+uv run hn-scrape list --years 3         # only the search-result stage
+uv run hn-scrape details --max-details 5000
+uv run hn-scrape export                 # rebuild the CSV from what's stored
+uv run --group dev pytest                   # offline tests (no network)
+```
+
+Every stage resumes where it left off (state in `data/raw/`). Output: `data/stockholm_innerstad_lagenheter.csv`.
+
+## How it works
+
+- Requests use `curl_cffi` with a Chrome fingerprint (plain HTTP clients get a Cloudflare 403),
+  ~2 s apart with jitter and exponential backoff. The run stops cleanly if it keeps being blocked.
+- Data is read from the Next.js flight payload embedded in each page (`SaleCard` objects on
+  search pages, `SoldPropertyListing` on detail pages).
+- A search returns at most 50 pages × 50 results, so the scraper splits searches by selling-price
+  band (and halves any band that hits the limit). Results are newest first, so each band stops
+  once it reaches sales older than the cutoff.
+- Broker names, emails and phone numbers are removed before anything is written to disk.
+
+## Columns
+
+From search results (all rows): price, asking price, price change %, kr/m², living/supplemental area,
+rooms, monthly fee, sold date, lat/lon, address, area slug, broker agency.
+From detail pages (rows covered by `details`): floor, floors in building, construction year, tenure,
+district, BRF name + org nr, running costs, amenities, number of recorded sales.

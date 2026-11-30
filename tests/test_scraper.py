@@ -1,0 +1,151 @@
+import csv
+import json
+import re
+from pathlib import Path
+from types import SimpleNamespace
+
+from hn import cli
+from hn.parse import (
+    area_from_slug, parse_area, parse_detail_page, parse_floor, parse_number,
+    parse_search_page, parse_year,
+)
+from hn.records import card_to_row, detail_to_row, strip_personal
+
+FIX = Path(__file__).parent / "fixtures"
+
+
+def test_parse_search_page():
+    res = parse_search_page((FIX / "sold_search.html").read_text())
+    assert res["total"] == 252015
+    assert len(res["cards"]) == 50
+    row = card_to_row(res["cards"][0])
+    assert row["id"] == "3473812676025391661"
+    assert row["final_price"] == 6_790_000
+    assert row["asking_price"] is None  # "Pris på förfrågan"
+    assert row["living_area"] == 48 and row["rooms"] == 2
+    assert row["monthly_fee"] == 3563 and row["sqm_price"] == 141_458
+    assert row["housing_form"] == "APARTMENT"
+    assert row["area_slug"] == "norrmalm"
+    assert row["sold_date"] == "2026-11-30"
+    assert row["street_address"] == "Exempelgatan 1"  # fixtures are anonymised
+    assert row["lat"] == 59.337
+    ts = [float(c["soldAt"]) for c in res["cards"]]
+    assert ts == sorted(ts, reverse=True)  # newest first, which the list stage relies on
+
+
+def test_parse_detail_page():
+    d = parse_detail_page((FIX / "sold_detail.html").read_text())
+    row = detail_to_row(d)
+    assert row["construction_year"] == 1872
+    assert row["floor"] == 2
+    assert row["tenure"] == "TENANT_OWNERSHIP"
+    assert row["district"] == "Norrmalm"
+    assert "inom tullarna" in row["district_all"]
+    assert row["brf_name"] == "BRF Rörstrand 7"
+    assert row["detail_fee"] == 3563
+
+
+def test_strip_personal_removes_broker_contact():
+    d = parse_detail_page((FIX / "sold_detail.html").read_text())
+    dumped = json.dumps(strip_personal(d))
+    assert "@" not in dumped and "phoneNumber" not in dumped and '"broker"' not in dumped
+
+
+def test_formatters():
+    assert parse_number("1\xa0450\xa0000\xa0kr") == 1_450_000
+    assert parse_number("2,5\xa0rum") == 2.5
+    assert parse_number("+11\xa0%") == 11 and parse_number("-3\xa0%") == -3
+    assert parse_number("Pris på förfrågan") is None
+    assert parse_area("148+100\xa0m²") == (148, 100)
+    assert parse_area("1\xa0187\xa0m²") == (1187, None)
+    assert parse_floor("3 av 5") == (3, 5)
+    assert parse_floor("BV av 4") == (0, 4)
+    assert parse_floor("1,5") == (1.5, None)
+    assert parse_year("1929-1930") == 1929
+    assert area_from_slug("lagenhet-2-5rum-vasastan-stockholms-kommun-x-1-9") == "vasastan"
+    assert area_from_slug("lagenhet-1,5rum-hammarby-sjostad-stockholms-kommun-x-1-9") == "hammarby-sjostad"
+
+
+# ---------------------------------------------------------------- list stage
+
+def _page_html(cards, total):
+    payload = json.dumps({"__typename": "SoldListingResults", "total": total, "x": cards})
+    payload = payload.replace(", ", ",").replace(": ", ":")
+    return "<script>self.__next_f.push(%s)</script>" % json.dumps([1, payload])
+
+
+class FakeClient:
+    """Serves synthetic sales: one sale per 1,000 kr of price, one per hour of age."""
+
+    def __init__(self, now_ts, n_sales=6000):
+        self.n_requests = 0
+        self.sales = [
+            {"__typename": "SaleCard", "id": str(i), "slug": f"lagenhet-2rum-x-stockholms-kommun-y-{i}",
+             "soldAt": str(float(now_ts - i * 3600 * 6)), "finalPrice": f"{1_000_000 + i * 1000} kr",
+             "housingForm": {"__typename": "HousingForm", "symbol": "APARTMENT" if i % 10 else "VILLA"}}
+            for i in range(n_sales)
+        ]
+
+    def search_page(self, location_id, item_type, lo, hi, page):
+        self.n_requests += 1
+        hits = [s for s in self.sales if lo <= parse_number(s["finalPrice"]) <= (hi or float("inf"))]
+        hits.sort(key=lambda s: -float(s["soldAt"]))
+        if page > cli.MAX_PAGES:
+            return _page_html([], len(hits))
+        return _page_html(hits[(page - 1) * 50: page * 50], len(hits))
+
+
+def test_list_stage_splits_bands_and_respects_cutoff(tmp_path, monkeypatch):
+    import time
+    now = time.time()
+    client = FakeClient(now)
+    # Squash all price bands into one wide band so splitting is exercised.
+    monkeypatch.setattr(cli, "initial_bands", lambda: [(0, 10_000_000_000)])
+    monkeypatch.setattr(cli, "MAX_PAGES", 5)  # 250 results per band before split
+    store = cli.Store(tmp_path)
+    args = SimpleNamespace(location_id="1", item_type="x", years=1.0, name="out")
+    cli.run_list(client, store, args)
+
+    cutoff = store.load_progress()["config"]["cutoff_ts"]
+    expected = {s["id"] for s in client.sales
+                if float(s["soldAt"]) >= cutoff and s["housingForm"]["symbol"] == "APARTMENT"}
+    assert set(store.load_cards()) == expected
+
+    # Resume: nothing left to do, so no new requests.
+    before = client.n_requests
+    cli.run_list(client, store, args)
+    assert client.n_requests == before
+
+    out = cli.run_export(store, args)
+    rows = list(csv.DictReader(out.open()))
+    assert len(rows) == len(expected)
+    assert rows[0]["sold_timestamp"] >= rows[-1]["sold_timestamp"]
+
+
+def test_open_top_band():
+    bands = cli.initial_bands()
+    assert bands[-1][1] is None  # no huge selling_price_max (the site 500s on it)
+    assert all(b[0] == a[1] + 1 for a, b in zip(bands, bands[1:]))  # contiguous, no gaps
+
+
+def test_details_stage_skips_failing_pages_and_retries_later(tmp_path):
+    from hn.client import BlockedError
+    detail_html = (FIX / "sold_detail.html").read_text()
+
+    class DetailClient:
+        n_requests = 0
+        def __init__(self, bad):
+            self.bad = bad
+        def get(self, url, max_retries=None):
+            if url.endswith(self.bad):
+                raise BlockedError("HTTP 500")
+            return detail_html
+
+    store = cli.Store(tmp_path)
+    store.append_cards([{"id": str(i), "slug": f"s{i}", "soldAt": str(1e9 + i)} for i in range(3)])
+    args = SimpleNamespace(max_details=-1)
+    cli.run_details(DetailClient(bad="s1"), store, args)
+    recs = store.load_details()
+    assert recs["0"]["detail"] and recs["2"]["detail"] and recs["1"]["error"]
+    cli.run_details(DetailClient(bad="nothing"), store, args)  # next run retries only the failure
+    assert store.load_details()["1"]["detail"]
