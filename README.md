@@ -54,8 +54,10 @@ uv sync --group ml
 uv run jupyter lab notebooks/
 ```
 
-- `src/hn/features.py`: feature engineering, cleaning, time-based split and error report
-  (shared by notebooks and training code).
+- `src/hn/features.py`: feature engineering, cleaning, monthly price index (the target is
+  de-trended with it), time-based split and error report (shared by notebooks and training code).
+- `src/hn/evaluate.py`: rolling evaluation over consecutive 3-month windows, the standard test
+  for model changes.
 - `notebooks/01_feature_engineering.ipynb`: data exploration, feature checks, baseline XGBoost,
   feature ablation, error analysis.
 

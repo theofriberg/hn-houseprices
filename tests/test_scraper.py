@@ -173,3 +173,60 @@ def test_details_stage_skips_failing_pages_and_retries_later(tmp_path):
     assert recs["0"]["detail"] and recs["2"]["detail"] and recs["1"]["error"]
     cli.run_details(DetailClient(bad="nothing"), store, args)  # next run retries only the failure
     assert store.load_details()["1"]["detail"]
+
+
+# ------------------------------------------------------------------ features
+
+def _synthetic_sales(n=6000, seed=0):
+    import numpy as np
+    import pandas as pd
+    rng = np.random.default_rng(seed)
+    month = rng.integers(0, 12, n)
+    # Mix shift: later months sell bigger flats further out, which a plain
+    # median kr/m² would mistake for a price change.
+    area = rng.uniform(25, 120, n) * (1 + 0.02 * month)
+    lat = 59.33 + rng.normal(0, 0.01, n) + 0.0005 * month
+    lon = 18.06 + rng.normal(0, 0.02, n)
+    true_index = 0.01 * month  # +1% per month
+    log_sqm = 11.6 - 0.15 * np.log(area / 50) - 3 * (lat - 59.33) + true_index + rng.normal(0, 0.05, n)
+    df = pd.DataFrame({
+        "sold_date": pd.to_datetime({"year": 2025, "month": month + 1, "day": rng.integers(1, 29, n)}),
+        "final_price": np.exp(log_sqm) * area, "living_area": area,
+        "rooms": np.round(area / 25), "monthly_fee": area * 50.0, "lat": lat, "lon": lon,
+        "supplemental_area": np.nan,
+    })
+    return df, true_index, month
+
+
+def test_price_index_recovers_trend_despite_mix_shift():
+    import numpy as np
+    from hn.features import fit_price_index, index_level
+    df, true_index, month = _synthetic_sales()
+    idx = fit_price_index(df)
+    err = np.abs(idx.to_numpy() - 0.01 * np.arange(12))
+    assert err.max() < 0.01
+    # a plain median kr/m² per month is fooled by the mix shift
+    naive = np.log(df.final_price / df.living_area).groupby(month).median().to_numpy()
+    naive_err = np.abs((naive - naive[0]) - 0.01 * np.arange(12))
+    assert naive_err.max() > 3 * err.max()
+    # carry forward and drift for months after the index ends
+    future = df.iloc[:1].assign(sold_date=pd_ts("2026-03-15"))
+    assert abs(index_level(future, idx)[0] - idx.iloc[-1]) < 1e-12
+    assert abs(index_level(future, idx, drift_months=6)[0] - (idx.iloc[-1] + 0.03)) < 0.01
+
+
+def pd_ts(s):
+    import pandas as pd
+    return pd.Timestamp(s)
+
+
+def test_build_with_index_detrends_target():
+    import numpy as np
+    from hn.features import INDEX_LEVEL, TARGET, build, fit_price_index
+    df, _, _ = _synthetic_sales()
+    df = df.sort_values("sold_date").reset_index(drop=True)
+    idx = fit_price_index(df)
+    X = build(df, index=idx)
+    assert "months_since_start" not in X and "month_of_year" not in X
+    assert np.allclose(X[TARGET] + X[INDEX_LEVEL], np.log(df["final_price"]))
+    assert "month_of_year" in build(df, index=idx, season=True)
