@@ -15,9 +15,13 @@ Prediction modes compared for a de-trended model:
   * "index, monthly refresh": the same trained model, but each month's
                         prediction uses an index refitted on all sales up to
                         the previous month (what a deployed model would do).
+
+Training data is de-noised by default with `residual_filter()` (drops sales
+whose price is >42% above / >30% below an out-of-fold prediction); pass
+`train_filter=None` to train on everything.
 """
 
-from typing import Dict, List, Optional, Sequence
+from typing import Callable, Dict, List, Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -51,6 +55,46 @@ def fit_models(X: pd.DataFrame, cols: Sequence[str], train: np.ndarray, es: np.n
     return models
 
 
+def residual_filter(threshold: float = 0.35, n_folds: int = 5, n_estimators: int = 600,
+                    seed: int = 0) -> Callable:
+    """Training-row filter: drop sales whose price is far from what a model
+    trained on the other sales predicts (cross-validated noise filtering).
+
+    Out-of-fold predictions (random K folds) over the candidate training rows;
+    rows with |log residual| > `threshold` are dropped. 0.35 means more than
+    1.42x the prediction (42% above) or below 0.70x (30% below). Mostly data
+    errors and sales on unusual terms; ~0.5% of rows. Single pass: flag once,
+    then the real model trains on the rest. Only ever applied to training /
+    early-stopping rows, never to evaluation rows.
+
+    Rolling evaluation (index, frozen; 11k detail pages): median error
+    5.95% -> 5.87%, within 10% 73.6% -> 74.1%, better in all three windows.
+    Stricter thresholds (0.25, 0.18) remove legitimate sales and help less;
+    pseudo-Huber / absolute-error losses were worse than no filtering.
+    The number dropped in the last call is in `.n_dropped`.
+    """
+    def f(df, X, cols, rows):
+        keep = np.ones(len(df), dtype=bool)
+        idx = np.flatnonzero(rows)
+        folds = np.random.default_rng(seed).permutation(len(idx)) % n_folds
+        resid = np.empty(len(idx))
+        for k in range(n_folds):
+            fit_rows, hold = idx[folds != k], idx[folds == k]
+            m = xgb.XGBRegressor(n_estimators=n_estimators, learning_rate=0.05, max_depth=6, subsample=0.8,
+                                 colsample_bytree=0.8, tree_method="hist", random_state=seed)
+            m.fit(X.iloc[fit_rows][cols], X.iloc[fit_rows][F.TARGET])
+            resid[folds == k] = X.iloc[hold][F.TARGET].to_numpy() - m.predict(X.iloc[hold][cols])
+        keep[idx[np.abs(resid) > threshold]] = False
+        f.n_dropped = int((~keep).sum())
+        return keep
+    f.n_dropped = 0
+    return f
+
+
+# The default de-noising filter for training data.
+DEFAULT_TRAIN_FILTER = residual_filter(0.35)
+
+
 def predict_log(models: list, X: pd.DataFrame, cols: Sequence[str], rows: np.ndarray) -> np.ndarray:
     """Log price predictions (index level added back), averaged over models."""
     rel = np.mean([m.predict(X.loc[rows, cols]) for m in models], axis=0)
@@ -61,17 +105,30 @@ def evaluate_window(df: pd.DataFrame, start, stop, es_months: int = 2, seeds=(0,
                     params: Optional[dict] = None, season: bool = False,
                     modes: Sequence[str] = ("no index", "index, frozen", "index, frozen + drift",
                                             "index, monthly refresh"),
-                    drift_months: int = 6) -> Dict[str, np.ndarray]:
-    """Log-price predictions for the rows in [start, stop), per mode, plus "actual"."""
+                    drift_months: int = 6,
+                    train_filter: Optional[Callable] = DEFAULT_TRAIN_FILTER) -> Dict[str, np.ndarray]:
+    """Log-price predictions for the rows in [start, stop), per mode, plus "actual".
+
+    `train_filter(df, X, cols, rows) -> keep mask` drops training and
+    early-stopping rows (default: `residual_filter(0.35)`; None = keep all).
+    Evaluation rows are never dropped.
+    """
     dates = df["sold_date"]
     ev = ((dates >= start) & (dates < stop)).to_numpy()
-    es = ((dates >= start - pd.DateOffset(months=es_months)) & (dates < start)).to_numpy()
-    train = (dates < start - pd.DateOffset(months=es_months)).to_numpy()
+    es0 = ((dates >= start - pd.DateOffset(months=es_months)) & (dates < start)).to_numpy()
+    train0 = (dates < start - pd.DateOffset(months=es_months)).to_numpy()
     out = {"actual": np.log(df.loc[ev, "final_price"].to_numpy())}
+
+    def masks(X, cols):
+        if train_filter is None:
+            return train0, es0
+        keep = train_filter(df, X, cols, train0 | es0)
+        return train0 & keep, es0 & keep
 
     if "no index" in modes:
         X = F.build(df)
         cols = F.feature_columns(X)
+        train, es = masks(X, cols)
         out["no index"] = predict_log(fit_models(X, cols, train, es, seeds, params), X, cols, ev)
 
     if not any(m.startswith("index") for m in modes):
@@ -79,6 +136,7 @@ def evaluate_window(df: pd.DataFrame, start, stop, es_months: int = 2, seeds=(0,
     index = F.fit_price_index(df[dates < start])
     X = F.build(df, index=index, season=season)
     cols = F.feature_columns(X)
+    train, es = masks(X, cols)
     models = fit_models(X, cols, train, es, seeds, params)
     if "index, frozen" in modes:
         out["index, frozen"] = predict_log(models, X, cols, ev)
@@ -113,5 +171,5 @@ def rolling_evaluate(df: pd.DataFrame, n_windows: int = 3, window_months: int = 
     rows = {}
     for mode, (a, p) in pooled.items():
         r = F.report(np.concatenate(a), np.concatenate(p))
-        rows[mode] = {k: r[k] for k in ("MdAPE_%", "within_10%", "bias_%")} | per_window[mode]
+        rows[mode] = {k: r[k] for k in ("MdAPE_%", "MAPE_%", "within_10%", "bias_%")} | per_window[mode]
     return pd.DataFrame(rows).T
