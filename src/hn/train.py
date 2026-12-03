@@ -35,6 +35,7 @@ import pandas as pd
 
 from . import evaluate as E
 from . import features as F
+from . import interval as I
 
 DEFAULT_DATA = Path("data/stockholm_innerstad_lagenheter.csv")
 DEFAULT_OUT = Path("models")
@@ -67,17 +68,18 @@ def split_settings(settings: dict):
     return params, params.pop("denoise_threshold", DEFAULT_THRESHOLD)
 
 
-def score(wins: List[E.Window], settings: dict, trial=None) -> dict:
+def score(wins: List[E.Window], settings: dict, trial=None, keep_predictions: bool = False):
     """Pooled error over the tuning windows. Reports after each window so a
     pruner can stop a bad trial early."""
     import optuna
 
     params, threshold = split_settings(settings)
-    actual, pred, trees = [], [], []
+    actual, pred, known, trees = [], [], [], []
     for i, w in enumerate(wins):
         p, n = w.fit_predict(params, threshold)
         actual.append(w.actual)
         pred.append(p)
+        known.append(I.floor_known(w.X.loc[w.ev]))
         trees += n
         mae = float(np.mean(np.abs(np.concatenate(pred) - np.concatenate(actual))))
         if trial is not None:
@@ -85,8 +87,11 @@ def score(wins: List[E.Window], settings: dict, trial=None) -> dict:
             if trial.should_prune():
                 raise optuna.TrialPruned()
     rep = F.report(np.concatenate(actual), np.concatenate(pred))
-    return {"log_mae": mae, "MdAPE_%": rep["MdAPE_%"], "within_10%": rep["within_10%"],
-            "bias_%": rep["bias_%"], "n_trees": int(round(np.mean(trees)))}
+    out = {"log_mae": mae, "MdAPE_%": rep["MdAPE_%"], "within_10%": rep["within_10%"],
+           "bias_%": rep["bias_%"], "n_trees": int(round(np.mean(trees)))}
+    if not keep_predictions:
+        return out
+    return out, {"pred": np.concatenate(pred), "actual": np.concatenate(actual), "known": np.concatenate(known)}
 
 
 def tune(wins, n_trials: int, storage: Path, study_name: str, fingerprint: str, seed: int = 0):
@@ -202,11 +207,13 @@ def main(argv=None):
               + (f" (defaults: {base.value:.4f}, {base.user_attrs['MdAPE_%']:.2f}%)" if base else ""))
     else:
         settings = dict(DEFAULT_TRIAL)
-        print("Scoring default params on the tuning windows ...")
-        tuning = score(wins, settings)
-        print(f"Defaults: log MAE {tuning['log_mae']:.4f}, MdAPE {tuning['MdAPE_%']:.2f}%")
-    params, threshold = split_settings(settings)
     print("Settings:", json.dumps(settings))
+    print("Scoring them on the tuning windows ...")
+    scored, oot = score(wins, settings, keep_predictions=True)
+    if study is None:
+        tuning = scored
+    print(f"Tuning windows: log MAE {scored['log_mae']:.4f}, MdAPE {scored['MdAPE_%']:.2f}%")
+    params, threshold = split_settings(settings)
 
     # ---- 2. holdout, scored once
     print(f"Holdout {holdout_start:%Y-%m-%d}..{end:%Y-%m-%d} ...")
@@ -217,6 +224,19 @@ def main(argv=None):
     holdout = {mode: F.report(actual, pred) for mode, pred in res.items()}
     print(pd.DataFrame(holdout).T[["MdAPE_%", "MAPE_%", "within_10%", "bias_%"]].round(2).to_string())
 
+    # ---- prediction intervals: calibrated on the tuning windows, checked on
+    # the holdout, then refitted on both for the saved model
+    ho = (df["sold_date"] >= holdout_start).to_numpy()
+    ho_known = I.floor_known(F.apartment_features(df[ho]))
+    ho_pred = res["index, frozen"]
+    cov = I.coverage(I.fit(oot["pred"], oot["actual"], oot["known"]), ho_pred, actual, ho_known)
+    interval = I.fit(np.concatenate([oot["pred"], ho_pred]), np.concatenate([oot["actual"], actual]),
+                     np.concatenate([oot["known"], ho_known]))
+    holdout["interval_coverage"] = cov
+    print(f"95% interval: holdout coverage {100 * cov:.1f}% (calibrated on the tuning windows); "
+          f"range " + ", ".join(f"{100 * np.expm1(g['lo']):+.0f}/{100 * np.expm1(g['hi']):+.0f}%"
+                                for g in interval["groups"]))
+
     # ---- 3. final model on everything
     n_trees = int(round(tuning["n_trees"] * 1.1))
     print(f"Final model on all {len(df)} sales, {n_trees} trees x {len(seeds)} seeds ...")
@@ -226,6 +246,7 @@ def main(argv=None):
         "settings": settings, "params": {**E.DEFAULT_PARAMS, **params, "n_estimators": n_trees},
         "n_models": len(models), "n_denoised": n_dropped, "season": False,
         "tuning": tuning, "holdout": {"start": holdout_start, "end": end, **holdout},
+        "interval": interval,
     }
     if not args.no_save:
         out_dir = args.out / datetime.now().strftime("%Y%m%d-%H%M%S")

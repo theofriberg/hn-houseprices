@@ -259,6 +259,26 @@ def test_train_save_load_predict(tmp_path):
     from hn.predict import value_listing
     r = value_listing(URL, m, _PageClient(_listing_page(coordinates={"lat": 59.33, "long": 18.06})))
     assert np.isfinite(r["predicted_price"]) and r["predicted_price"] > 0
+    assert r["low"] < r["predicted_price"] < r["high"]
+    iv = m.predict_interval(homes, date="2025-12-20")
+    assert (iv["low"] < iv["price"]).all() and (iv["price"] < iv["high"]).all()
+
+
+def test_interval_groups_and_coverage():
+    import numpy as np
+    from hn import interval as I
+    rng = np.random.default_rng(0)
+    n = 4000
+    pred = rng.normal(15.5, 0.5, n)
+    known = rng.random(n) < 0.8
+    # error spread grows with price, and is wider when the floor is unknown
+    sd = 0.05 + 0.05 * (pred > 15.5) + 0.05 * ~known
+    actual = pred + rng.normal(0, sd)
+    spec = I.fit(pred[:2000], actual[:2000], known[:2000])
+    assert len(spec["groups"]) == 5  # 4 price bands + unknown floor
+    assert abs(I.coverage(spec, pred[2000:], actual[2000:], known[2000:]) - 0.95) < 0.02
+    widths = [g["hi"] - g["lo"] for g in spec["groups"]]
+    assert widths[3] > widths[0] and widths[4] > widths[0]
 
 
 # ------------------------------------------------------------------ listings

@@ -76,6 +76,11 @@ With a listing URL, `hn-predict` fetches the page (one request) and checks that 
 apartment (bostadsrätt) inside the tullar, the area the model is trained on. If it is, it prints the
 predicted final price, the typical error range from the holdout and the difference from the asking price.
 
+Each prediction comes with a 95% interval: the 2.5% and 97.5% quantiles of the model's errors on
+months it wasn't trained on (split conformal), taken separately for four price bands and for homes
+with unknown floor, since their errors are wider. Errors are skewed upwards, so the interval is too
+(roughly −15% / +20%). Calibrated on the tuning windows, it covered 96% of holdout sales.
+
 The last 3 months are a holdout that tuning never sees. Hyperparameters (and the de-noise
 threshold) are tuned with Optuna on three 3-month rolling windows before it; the objective is
 mean |log error|. The chosen settings are scored once on the holdout, then the final model is

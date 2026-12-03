@@ -23,6 +23,7 @@ import numpy as np
 import pandas as pd
 
 from . import features as F
+from . import interval as I
 
 # Inputs the features read. Missing ones become NaN (detail-page fields are
 # allowed to be missing, as in training).
@@ -79,14 +80,30 @@ class Model:
         X = F.build(both, index=self.index, season=self.meta.get("season", False))
         return X.iloc[len(ref):].set_index(homes.index)
 
-    def predict(self, homes: pd.DataFrame, date=None) -> np.ndarray:
-        """Predicted price in SEK for each row of `homes`."""
+    def _predict_log(self, X: pd.DataFrame) -> np.ndarray:
         import xgboost as xgb
 
-        X = self.features(homes, date)
         d = xgb.DMatrix(X[self.cols])
-        rel = np.mean([b.predict(d) for b in self.models], axis=0)
-        return np.exp(rel + X[F.INDEX_LEVEL].to_numpy())
+        return np.mean([b.predict(d) for b in self.models], axis=0) + X[F.INDEX_LEVEL].to_numpy()
+
+    def predict(self, homes: pd.DataFrame, date=None) -> np.ndarray:
+        """Predicted price in SEK for each row of `homes`."""
+        return np.exp(self._predict_log(self.features(homes, date)))
+
+    @property
+    def has_interval(self) -> bool:
+        return "interval" in self.meta
+
+    def predict_interval(self, homes: pd.DataFrame, date=None) -> pd.DataFrame:
+        """Columns price, low, high (SEK). [low, high] is a 95% prediction
+        interval (see interval.py); NaN for models trained before intervals."""
+        X = self.features(homes, date)
+        pred = self._predict_log(X)
+        out = pd.DataFrame({"price": np.exp(pred), "low": np.nan, "high": np.nan}, index=homes.index)
+        if self.has_interval:
+            lo, hi = I.bounds(self.meta["interval"], pred, I.floor_known(X))
+            out["low"], out["high"] = np.exp(lo), np.exp(hi)
+        return out
 
 
 def value_listing(url: str, model: "Model", client=None) -> dict:
@@ -95,14 +112,27 @@ def value_listing(url: str, model: "Model", client=None) -> dict:
     from . import listing
 
     row, warnings = listing.fetch(url, client)
-    price = float(model.predict(pd.DataFrame([row]))[0])
-    return {**row, "predicted_price": price, "warnings": warnings}
+    p = model.predict_interval(pd.DataFrame([row])).iloc[0]
+    return {**row, "predicted_price": float(p["price"]), "low": float(p["low"]), "high": float(p["high"]),
+            "warnings": warnings}
 
 
 def _typical_error(model: "Model") -> Optional[float]:
     h = model.meta.get("holdout", {})
     r = h.get("index, monthly refresh") or h.get("index, frozen")
     return r["MdAPE_%"] / 100 if r else None
+
+
+def _print_ranges(price, low, high, model: "Model"):
+    err = _typical_error(model)
+    if err:
+        print(f"  Typical error ±{100 * err:.1f}% -> half of sales land within "
+              f"{price * (1 - err) / 1e6:.2f}-{price * (1 + err) / 1e6:.2f} MSEK")
+    if low is not None and not pd.isna(low):
+        print(f"  95% interval: {low / 1e6:.2f}-{high / 1e6:.2f} MSEK "
+              f"({100 * (low / price - 1):+.0f}% / {100 * (high / price - 1):+.0f}%)")
+    else:
+        print("  (no 95% interval: this model predates them, retrain with hn-train)")
 
 
 def _fmt(x, unit="", nd=0):
@@ -121,10 +151,7 @@ def print_valuation(r: dict, model: "Model"):
         print(f"  note: {w}")
     price, ask = r["predicted_price"], r.get("asking_price")
     print(f"\n  Predicted final price: {price / 1e6:.2f} MSEK ({_fmt(price / r['living_area'], ' kr/m²')})")
-    err = _typical_error(model)
-    if err:
-        print(f"  Typical error ±{100 * err:.1f}% -> half of sales land within "
-              f"{price * (1 - err) / 1e6:.2f}-{price * (1 + err) / 1e6:.2f} MSEK")
+    _print_ranges(price, r.get("low"), r.get("high"), model)
     if ask:
         print(f"  Asking price: {ask / 1e6:.2f} MSEK (prediction {100 * (price / ask - 1):+.1f}% vs asking)")
     else:
@@ -167,8 +194,10 @@ def main(argv=None):
         "lat": a.lat, "lon": a.lon, "living_area": a.area, "rooms": a.rooms, "monthly_fee": a.fee,
         "floor": a.floor, "floors_in_building": a.floors_in_building, "construction_year": a.construction_year,
     }])
-    price = m.predict(home, a.date)[0]
-    print(f"{price / 1e6:.2f} MSEK ({price / a.area:,.0f} kr/m²)  [model {m.path.name}]")
+    p = m.predict_interval(home, a.date).iloc[0]
+    print(f"Predicted final price: {p['price'] / 1e6:.2f} MSEK ({_fmt(p['price'] / a.area, ' kr/m²')})")
+    _print_ranges(p["price"], p["low"], p["high"], m)
+    print(f"  [model {m.path.name}]")
 
 
 if __name__ == "__main__":
