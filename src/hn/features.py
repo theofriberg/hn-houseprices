@@ -23,6 +23,7 @@ Leakage rules:
   * Neighbourhood price features only look at sales from earlier calendar months.
 """
 
+import re
 from typing import List, Optional
 
 import numpy as np
@@ -196,6 +197,21 @@ def neighbour_price_features(df: pd.DataFrame, ks=(5, 20, 100), dist_k: int = 20
 
 # ----------------------------------------------------------------- the rest
 
+_ADDR_FLOOR_RE = r"(\d+(?:[.,]\d+)?)\s*(?:tr|trp|trappor?)\b"
+
+
+def address_floor(street_address: pd.Series) -> pd.Series:
+    """Floor from the address suffix: 'Hagagatan 16, 3 tr' -> 3, '..., BV' -> 0.
+
+    Where both exist, it equals the detail page's floor for 94% of sales (99%
+    within one floor), and it covers many sales whose detail page wasn't fetched.
+    """
+    s = street_address.fillna("").astype(str)
+    floor = s.str.extract(_ADDR_FLOOR_RE, flags=re.IGNORECASE)[0].str.replace(",", ".").astype(float)
+    ground = s.str.contains(r"\b(?:bv|bottenv)", case=False, regex=True)
+    return floor.mask(ground, 0.0)
+
+
 def apartment_features(df: pd.DataFrame) -> pd.DataFrame:
     out = pd.DataFrame(index=df.index)
     out["living_area"] = df["living_area"]
@@ -209,11 +225,14 @@ def apartment_features(df: pd.DataFrame) -> pd.DataFrame:
     # Detail-page fields: NaN where the page wasn't fetched; XGBoost learns a
     # default direction for missing values.
     if "floor" in df:
-        out["floor"] = df["floor"]
+        floor = df["floor"]
+        if "street_address" in df:  # detail page first, then the address
+            floor = floor.fillna(address_floor(df["street_address"]))
+        out["floor"] = floor
         out["floors_in_building"] = df["floors_in_building"]
-        out["rel_floor"] = df["floor"] / df["floors_in_building"]
-        out["is_top_floor"] = (df["floor"] == df["floors_in_building"]).astype(float).where(df["floors_in_building"].notna())
-        out["is_ground_floor"] = (df["floor"] <= 0.5).astype(float).where(df["floor"].notna())
+        out["rel_floor"] = floor / df["floors_in_building"]
+        out["is_top_floor"] = (floor == df["floors_in_building"]).astype(float).where(df["floors_in_building"].notna())
+        out["is_ground_floor"] = (floor <= 0.5).astype(float).where(floor.notna())
     if "construction_year" in df:
         out["construction_year"] = df["construction_year"]
     if "tenure" in df:

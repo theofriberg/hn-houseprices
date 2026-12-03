@@ -127,6 +127,8 @@ def print_valuation(r: dict, model: "Model"):
               f"{price * (1 - err) / 1e6:.2f}-{price * (1 + err) / 1e6:.2f} MSEK")
     if ask:
         print(f"  Asking price: {ask / 1e6:.2f} MSEK (prediction {100 * (price / ask - 1):+.1f}% vs asking)")
+    else:
+        print("  Asking price: not given (price on request)")
     print(f"  [model {model.path.name}]")
 
 

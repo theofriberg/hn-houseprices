@@ -305,7 +305,7 @@ def test_listing_fetch_and_validate():
     bad = [
         _listing_page(housingForm={"symbol": "VILLA"}),
         _listing_page(districts=[{"id": "1", "fullName": "Bromma"}]),
-        _listing_page(tenure={"symbol": "OWNERSHIP"}),
+        _listing_page(tenure={"symbol": "OWNED"}),
         "<html>nothing here</html>",
     ]
     for html in bad:
@@ -315,3 +315,18 @@ def test_listing_fetch_and_validate():
         listing.check_url("https://www.hemnet.se/salda/lagenhet-2rum-vasastan-123")
     _, warnings = listing.fetch(URL, _PageClient(_listing_page(isNewConstruction=True)))
     assert warnings
+    # price on request, floor only in the address, no construction year
+    row, warnings = listing.fetch(URL, _PageClient(_listing_page(
+        askingPrice=None, formattedFloor=None, legacyConstructionYear=None)))
+    assert row["asking_price"] is None and row["floor"] == 2  # "Exempelgatan 1, 2 tr"
+    assert any("construction year" in w for w in warnings) and not any("floor" in w for w in warnings)
+    # tenure "Information saknas": predicted as unknown, with a note
+    row, warnings = listing.fetch(URL, _PageClient(_listing_page(tenure={"symbol": "UNKNOWN"})))
+    assert row["tenure"] is None and any("tenure not stated" in w for w in warnings)
+
+
+def test_address_floor():
+    import pandas as pd
+    from hn.features import address_floor
+    got = address_floor(pd.Series(["Gatan 16, 3 tr", "Gatan 18", "Gatan 5, BV", "Gatan 1, 2,5 tr", None]))
+    assert got.fillna(-1).tolist() == [3.0, -1, 0.0, 2.5, -1]
