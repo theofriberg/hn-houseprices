@@ -230,3 +230,28 @@ def test_build_with_index_detrends_target():
     assert "months_since_start" not in X and "month_of_year" not in X
     assert np.allclose(X[TARGET] + X[INDEX_LEVEL], np.log(df["final_price"]))
     assert "month_of_year" in build(df, index=idx, season=True)
+
+
+def test_train_save_load_predict(tmp_path):
+    """Smoke test of the whole pipeline on synthetic data: tune 2 trials,
+    holdout, final fit, save, load, predict."""
+    import numpy as np
+    from hn import train
+    from hn.predict import Model
+    df, _, _ = _synthetic_sales(n=3000)
+    df = df.assign(id=[str(i) for i in range(len(df))],
+                   sold_timestamp=df["sold_date"].astype("int64") // 10**9)
+    csv_path = tmp_path / "sales.csv"
+    df.to_csv(csv_path, index=False)
+    out = tmp_path / "models"
+    train.main(["--data", str(csv_path), "--out", str(out), "--trials", "2", "--holdout-months", "2",
+                "--windows", "2", "--window-months", "1", "--seeds", "1"])
+    run = next(p for p in out.iterdir() if p.is_dir())
+    m = Model.load(run)
+    homes = df.iloc[:5][["lat", "lon", "living_area", "rooms", "monthly_fee"]].assign(floor=None)
+    pred = m.predict(homes, date="2025-12-20")
+    assert pred.shape == (5,) and np.all(np.isfinite(pred))
+    # same ballpark as the synthetic market level for December
+    expect = np.exp(11.6 - 0.15 * np.log(homes.living_area / 50) - 3 * (homes.lat - 59.33) + 0.11) * homes.living_area
+    assert np.median(np.abs(np.log(pred / expect))) < 0.15
+    assert (out / "tuning.db").exists()

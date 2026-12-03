@@ -40,7 +40,7 @@ NEVER_FEATURES = {"sqm_price", "price_change_pct", "final_price", TARGET, INDEX_
 
 
 def load(path) -> pd.DataFrame:
-    df = pd.read_csv(path, dtype={"id": str, "brf_orgnr": str})
+    df = pd.read_csv(path, dtype={"id": str, "brf_orgnr": str}, low_memory=False)
     df["sold_date"] = pd.to_datetime(df["sold_date"])
     df = df.sort_values("sold_timestamp").reset_index(drop=True)
     return df
@@ -174,6 +174,7 @@ def neighbour_price_features(df: pd.DataFrame, ks=(5, 20, 100), dist_k: int = 20
     log_sqm = np.log(df["final_price"] / df["living_area"]).to_numpy()
     if index is not None:
         log_sqm = log_sqm - index_level(df, index)
+    has_price = np.isfinite(log_sqm)  # rows being valued have no price; never neighbours
     coords = np.radians(df[["lat", "lon"]].to_numpy())
     month = df["sold_date"].dt.to_period("M")
     cols = [f"nbr{k}_log_sqm_median" for k in ks]
@@ -181,7 +182,7 @@ def neighbour_price_features(df: pd.DataFrame, ks=(5, 20, 100), dist_k: int = 20
 
     for m in sorted(month.unique()):
         target_idx = np.flatnonzero(month == m)
-        pool = np.flatnonzero((month < m) & (month >= m - lookback_months))
+        pool = np.flatnonzero((month < m) & (month >= m - lookback_months) & has_price)
         if len(pool) < ks[-1]:
             continue
         tree = BallTree(coords[pool], metric="haversine")

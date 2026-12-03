@@ -58,8 +58,26 @@ uv run jupyter lab notebooks/
   de-trended with it), time-based split and error report (shared by notebooks and training code).
 - `src/hn/evaluate.py`: rolling evaluation over consecutive 3-month windows, the standard test
   for model changes.
+- `src/hn/train.py`: tuning, holdout evaluation and the final model (see below).
+- `src/hn/predict.py`: loads a saved model and values apartments.
 - `notebooks/01_feature_engineering.ipynb`: data exploration, feature checks, baseline XGBoost,
   feature ablation, error analysis.
+
+### Training
+
+```sh
+uv run --group ml hn-train --trials 60   # Optuna search, then holdout + final model
+uv run --group ml hn-train               # reuse the best settings found so far (or defaults)
+uv run --group ml hn-predict --lat 59.3365 --lon 18.0735 --area 55 --rooms 2 --fee 3200 --floor 3
+```
+
+The last 3 months are a holdout that tuning never sees. Hyperparameters (and the de-noise
+threshold) are tuned with Optuna on three 3-month rolling windows before it; the objective is
+mean |log error|. The chosen settings are scored once on the holdout, then the final model is
+trained on all data. The study is stored in `models/tuning.db`, so tuning resumes across runs.
+Each run saves a directory `models/<timestamp>/` with the models (XGBoost JSON), the price index,
+the reference sales used for neighbour features, the settings and the metrics. `models/` is
+git-ignored because it contains data.
 
 Clear notebook outputs before committing (they show addresses from the data):
 `uv run jupyter nbconvert --clear-output --inplace notebooks/*.ipynb`.

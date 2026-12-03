@@ -21,6 +21,7 @@ whose price is >42% above / >30% below an out-of-fold prediction); pass
 `train_filter=None` to train on everything.
 """
 
+from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Sequence
 
 import numpy as np
@@ -55,14 +56,34 @@ def fit_models(X: pd.DataFrame, cols: Sequence[str], train: np.ndarray, es: np.n
     return models
 
 
+def oof_residuals(X: pd.DataFrame, cols: Sequence[str], rows: np.ndarray, n_folds: int = 5,
+                  n_estimators: int = 600, seed: int = 0) -> np.ndarray:
+    """Out-of-fold log residuals (actual - predicted) for `rows`, NaN elsewhere.
+
+    Random K folds over the rows; each fold is predicted by a model trained on
+    the others. Independent of the main model's hyperparameters, so it can be
+    computed once and reused for any filter threshold.
+    """
+    resid = np.full(len(X), np.nan)
+    idx = np.flatnonzero(rows)
+    folds = np.random.default_rng(seed).permutation(len(idx)) % n_folds
+    for k in range(n_folds):
+        fit_rows, hold = idx[folds != k], idx[folds == k]
+        m = xgb.XGBRegressor(n_estimators=n_estimators, learning_rate=0.05, max_depth=6, subsample=0.8,
+                             colsample_bytree=0.8, tree_method="hist", random_state=seed)
+        m.fit(X.iloc[fit_rows][cols], X.iloc[fit_rows][F.TARGET])
+        resid[hold] = X.iloc[hold][F.TARGET].to_numpy() - m.predict(X.iloc[hold][cols])
+    return resid
+
+
 def residual_filter(threshold: float = 0.35, n_folds: int = 5, n_estimators: int = 600,
                     seed: int = 0) -> Callable:
     """Training-row filter: drop sales whose price is far from what a model
     trained on the other sales predicts (cross-validated noise filtering).
 
-    Out-of-fold predictions (random K folds) over the candidate training rows;
-    rows with |log residual| > `threshold` are dropped. 0.35 means more than
-    1.42x the prediction (42% above) or below 0.70x (30% below). Mostly data
+    Out-of-fold predictions (see `oof_residuals`) over the candidate training
+    rows; rows with |log residual| > `threshold` are dropped. 0.35 means more
+    than 1.42x the prediction (42% above) or below 0.70x (30% below). Mostly data
     errors and sales on unusual terms; ~0.5% of rows. Single pass: flag once,
     then the real model trains on the rest. Only ever applied to training /
     early-stopping rows, never to evaluation rows.
@@ -74,17 +95,8 @@ def residual_filter(threshold: float = 0.35, n_folds: int = 5, n_estimators: int
     The number dropped in the last call is in `.n_dropped`.
     """
     def f(df, X, cols, rows):
-        keep = np.ones(len(df), dtype=bool)
-        idx = np.flatnonzero(rows)
-        folds = np.random.default_rng(seed).permutation(len(idx)) % n_folds
-        resid = np.empty(len(idx))
-        for k in range(n_folds):
-            fit_rows, hold = idx[folds != k], idx[folds == k]
-            m = xgb.XGBRegressor(n_estimators=n_estimators, learning_rate=0.05, max_depth=6, subsample=0.8,
-                                 colsample_bytree=0.8, tree_method="hist", random_state=seed)
-            m.fit(X.iloc[fit_rows][cols], X.iloc[fit_rows][F.TARGET])
-            resid[folds == k] = X.iloc[hold][F.TARGET].to_numpy() - m.predict(X.iloc[hold][cols])
-        keep[idx[np.abs(resid) > threshold]] = False
+        resid = oof_residuals(X, cols, rows, n_folds, n_estimators, seed)
+        keep = ~(np.abs(resid) > threshold)  # NaN (rows not checked) -> keep
         f.n_dropped = int((~keep).sum())
         return keep
     f.n_dropped = 0
@@ -154,6 +166,52 @@ def evaluate_window(df: pd.DataFrame, start, stop, es_months: int = 2, seeds=(0,
             pred[rows] = predict_log(models, Xm, cols, rows)
         out["index, monthly refresh"] = pred[ev]
     return out
+
+
+@dataclass
+class Window:
+    """One evaluation window with everything that doesn't depend on the model's
+    hyperparameters precomputed (features, index, de-noise residuals), so many
+    hyperparameter trials can reuse it. Prediction mode: "index, frozen"."""
+    X: pd.DataFrame
+    cols: List[str]
+    train: np.ndarray
+    es: np.ndarray
+    ev: np.ndarray
+    resid: Optional[np.ndarray]  # OOF residuals over train | es, None = no de-noising
+
+    @property
+    def actual(self) -> np.ndarray:
+        return (self.X.loc[self.ev, F.TARGET] + self.X.loc[self.ev, F.INDEX_LEVEL]).to_numpy()
+
+    def masks(self, threshold: Optional[float]):
+        if self.resid is None or threshold is None:
+            return self.train, self.es
+        keep = ~(np.abs(self.resid) > threshold)
+        return self.train & keep, self.es & keep
+
+    def fit_predict(self, params: Optional[dict] = None, threshold: Optional[float] = 0.35,
+                    seeds: Sequence[int] = (0,)):
+        """Train on the window's past and predict it. Returns (log predictions,
+        number of trees each model used after early stopping)."""
+        train, es = self.masks(threshold)
+        models = fit_models(self.X, self.cols, train, es, seeds, params)
+        return predict_log(models, self.X, self.cols, self.ev), [m.best_iteration + 1 for m in models]
+
+
+def prepare_window(df: pd.DataFrame, start, stop, es_months: int = 2, season: bool = False,
+                   denoise: bool = True) -> Window:
+    """Build the window [start, stop): index fitted on sales before `start`,
+    training rows before the last `es_months` months, those months for early
+    stopping. Same split as `evaluate_window`."""
+    dates = df["sold_date"]
+    ev = ((dates >= start) & (dates < stop)).to_numpy()
+    es = ((dates >= start - pd.DateOffset(months=es_months)) & (dates < start)).to_numpy()
+    train = (dates < start - pd.DateOffset(months=es_months)).to_numpy()
+    X = F.build(df, index=F.fit_price_index(df[dates < start]), season=season)
+    cols = F.feature_columns(X)
+    resid = oof_residuals(X, cols, train | es) if denoise else None
+    return Window(X, cols, train, es, ev, resid)
 
 
 def rolling_evaluate(df: pd.DataFrame, n_windows: int = 3, window_months: int = 3,

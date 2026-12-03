@@ -7,6 +7,8 @@ dependencies = ["curl_cffi>=0.7"]
 
 [project.scripts]
 hn-scrape = "hn.cli:main"
+hn-train = "hn.train:main"
+hn-predict = "hn.predict:main"
 
 [dependency-groups]
 dev = ["pytest>=8"]
