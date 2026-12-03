@@ -68,8 +68,13 @@ uv run jupyter lab notebooks/
 ```sh
 uv run --group ml hn-train --trials 60   # Optuna search, then holdout + final model
 uv run --group ml hn-train               # reuse the best settings found so far (or defaults)
+uv run --group ml hn-predict <listing-url>   # value a for-sale listing (…/bostad/…)
 uv run --group ml hn-predict --lat 59.3365 --lon 18.0735 --area 55 --rooms 2 --fee 3200 --floor 3
 ```
+
+With a listing URL, `hn-predict` fetches the page (one request) and checks that the listing is an
+apartment (bostadsrätt) inside the tullar, the area the model is trained on. If it is, it prints the
+predicted final price, the typical error range from the holdout and the difference from the asking price.
 
 The last 3 months are a holdout that tuning never sees. Hyperparameters (and the de-noise
 threshold) are tuned with Optuna on three 3-month rolling windows before it; the objective is

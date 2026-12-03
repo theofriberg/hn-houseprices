@@ -255,3 +255,63 @@ def test_train_save_load_predict(tmp_path):
     expect = np.exp(11.6 - 0.15 * np.log(homes.living_area / 50) - 3 * (homes.lat - 59.33) + 0.11) * homes.living_area
     assert np.median(np.abs(np.log(pred / expect))) < 0.15
     assert (out / "tuning.db").exists()
+    # value a listing URL end to end (fake page, synthetic model)
+    from hn.predict import value_listing
+    r = value_listing(URL, m, _PageClient(_listing_page(coordinates={"lat": 59.33, "long": 18.06})))
+    assert np.isfinite(r["predicted_price"]) and r["predicted_price"] > 0
+
+
+# ------------------------------------------------------------------ listings
+
+def _listing_page(**overrides):
+    """A minimal for-sale listing page with fake data, in the flight format."""
+    listing = {
+        "__typename": "ActivePropertyListing", "id": "123", "streetAddress": "Exempelgatan 1, 2 tr",
+        "housingForm": {"__typename": "HousingForm", "symbol": "APARTMENT"},
+        "tenure": {"__typename": "Tenure", "symbol": "TENANT_OWNERSHIP"},
+        "districts": [{"__typename": "Location", "id": "473433", "fullName": "Vasastaden"},
+                      {"__typename": "Location", "id": "898741", "fullName": "Stockholm - inom tullarna"}],
+        "coordinates": {"__typename": "GeometryPoint", "lat": 59.345, "long": 18.052},
+        "livingArea": 65, "supplementalArea": None, "numberOfRooms": 2,
+        "fee": {"__typename": "Money", "amount": 4177},
+        "askingPrice": {"__typename": "Money", "amount": 8390000},
+        "formattedFloor": "3 av 5, hiss finns", "legacyConstructionYear": "1905",
+        "isNewConstruction": False, "isProject": False, "isUpcoming": False,
+    }
+    listing.update(overrides)
+    payload = json.dumps([1, json.dumps({"listing": listing}, separators=(",", ":"))])
+    return f"<html><script>self.__next_f.push({payload})</script></html>"
+
+
+class _PageClient:
+    def __init__(self, html):
+        self.html = html
+
+    def get(self, url, max_retries=None):
+        return self.html
+
+
+URL = "https://www.hemnet.se/bostad/lagenhet-2rum-vasastan-stockholms-kommun-exempelgatan-1-123"
+
+
+def test_listing_fetch_and_validate():
+    import pytest
+    from hn import listing
+    row, warnings = listing.fetch(URL, _PageClient(_listing_page()))
+    assert row["living_area"] == 65 and row["rooms"] == 2 and row["monthly_fee"] == 4177
+    assert row["floor"] == 3 and row["floors_in_building"] == 5 and row["construction_year"] == 1905
+    assert row["lat"] == 59.345 and row["lon"] == 18.052 and row["asking_price"] == 8390000
+    assert warnings == []
+    bad = [
+        _listing_page(housingForm={"symbol": "VILLA"}),
+        _listing_page(districts=[{"id": "1", "fullName": "Bromma"}]),
+        _listing_page(tenure={"symbol": "OWNERSHIP"}),
+        "<html>nothing here</html>",
+    ]
+    for html in bad:
+        with pytest.raises(listing.NotSupported):
+            listing.fetch(URL, _PageClient(html))
+    with pytest.raises(listing.NotSupported):
+        listing.check_url("https://www.hemnet.se/salda/lagenhet-2rum-vasastan-123")
+    _, warnings = listing.fetch(URL, _PageClient(_listing_page(isNewConstruction=True)))
+    assert warnings

@@ -152,3 +152,13 @@ def _names(items) -> List[str]:
         else:
             out.append(str(it))
     return [x for x in out if x]
+
+
+def parse_listing_page(html: str) -> Optional[dict]:
+    """The for-sale listing on a /bostad/ page (ActivePropertyListing), or None."""
+    buf = flight_payload(html)
+    best = None
+    for obj in _objects_of_type(buf, "ActivePropertyListing"):
+        if best is None or len(obj) > len(best):
+            best = obj
+    return best
